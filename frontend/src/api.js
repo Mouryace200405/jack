@@ -29,6 +29,18 @@ export const installSkill = (owner, repo, skill) =>
     body: JSON.stringify({ owner, repo, skill }),
   })
 export const getConversations = () => j(`${BASE}/conversations`)
+export const renderFile = (body) =>
+  j(`${BASE}/files/render`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+export const renderOutlinePptx = (body) =>
+  j(`${BASE}/files/outline-pptx`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
 export const createConversation = (model) =>
   j(`${BASE}/conversations`, {
     method: 'POST',
@@ -71,7 +83,12 @@ export async function streamChat(
         .split('\n')
         .find((l) => l.startsWith('data: '))
       if (!line) continue
-      const data = JSON.parse(line.slice(6))
+      let data
+      try {
+        data = JSON.parse(line.slice(6))
+      } catch {
+        continue
+      }
       if (data.type === 'token') onToken(data.content)
       else if (data.type === 'thinking' && onThinking) onThinking(data.content)
       else if (data.type === 'skill_used' && onSkillUsed)

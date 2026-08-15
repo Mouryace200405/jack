@@ -40,6 +40,18 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE messages ADD COLUMN trace TEXT NOT NULL DEFAULT ''"
         )
+    if "elapsed_ms" not in cols:
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0"
+        )
+    if "prompt_tokens" not in cols:
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0"
+        )
+    if "completion_tokens" not in cols:
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def get_db() -> sqlite3.Connection:

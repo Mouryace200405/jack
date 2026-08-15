@@ -39,7 +39,8 @@ function Tags({ tags }) {
   )
 }
 
-export default function Marketplace({ onClose, onInstalled }) {
+export default function Marketplace({ onClose, onInstalled, installedSkills = [] }) {
+  const installedSet = new Set(installedSkills)
   const [view, setView] = useState('trending') // trending | repos
   const [repos, setRepos] = useState([])
   const [trending, setTrending] = useState([])
@@ -194,11 +195,13 @@ export default function Marketplace({ onClose, onInstalled }) {
                 <p className="muted">Loading skills…</p>
               )}
               <div className="skill-grid">
-                {repoSkills.map((s) => (
+                {repoSkills.map((s) => {
+                  const isInstalled = s.installed || installedSet.has(s.name)
+                  return (
                   <div key={s.name} className="card">
                     <div className="card-head">
                       <b>{s.name}</b>
-                      {s.installed && <span className="installed-tag">installed</span>}
+                      {isInstalled && <span className="installed-tag">installed</span>}
                     </div>
                     <p className="card-desc">
                       {s.description || 'No description'}
@@ -211,12 +214,12 @@ export default function Marketplace({ onClose, onInstalled }) {
                     <div className="card-foot">
                       <button
                         className="btn btn-primary"
-                        disabled={s.installed || loading}
+                        disabled={isInstalled || loading}
                         onClick={() =>
                           install(current.owner, current.repo, s.name)
                         }
                       >
-                        {s.installed ? 'Installed' : loading ? 'Installing…' : 'Install'}
+                        {isInstalled ? 'Installed' : loading ? 'Installing…' : 'Install'}
                       </button>
                       {s.html_url && (
                         <a
@@ -230,7 +233,8 @@ export default function Marketplace({ onClose, onInstalled }) {
                       )}
                     </div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
               {!loading && repoSkills.length === 0 && !error && (
                 <p className="muted">No skills found in this repository.</p>
@@ -282,6 +286,7 @@ export default function Marketplace({ onClose, onInstalled }) {
                 )}
                 {list.map((s) => {
                   const [owner, repo] = (s.repo || '').split('/')
+                  const isInstalled = s.installed || installedSet.has(s.name)
                   return (
                     <div key={`${s.repo}-${s.name}`} className="card">
                       <div className="card-head">
@@ -289,7 +294,7 @@ export default function Marketplace({ onClose, onInstalled }) {
                         <span className="card-sub">
                           {owner}/{repo}
                         </span>
-                        {s.installed && (
+                        {isInstalled && (
                           <span className="installed-tag">installed</span>
                         )}
                         {s.hot && <span className="tag hot">hot</span>}
@@ -305,10 +310,10 @@ export default function Marketplace({ onClose, onInstalled }) {
                         {s.name && owner && repo && (
                           <button
                             className="btn btn-primary"
-                            disabled={s.installed || loading}
+                            disabled={isInstalled || loading}
                             onClick={() => installTrending(s)}
                           >
-                            {s.installed
+                            {isInstalled
                               ? 'Installed'
                               : loading
                                 ? 'Installing…'
