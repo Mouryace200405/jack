@@ -13,6 +13,7 @@ Everything is served over plain HTTPS; no `git` or `npx` required.
 
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import yaml
@@ -20,6 +21,7 @@ import yaml
 GITHUB_API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
 SKILLSMD_API = "https://skillsmd.dev/api"
+SKILLS_SH = "https://www.skills.sh"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = PROJECT_ROOT / ".opencode" / "skills"
@@ -193,6 +195,84 @@ def install_skill(owner: str, repo: str, name: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# skills.sh URL resolution (public page scrape, no Vercel OIDC token needed)
+# ---------------------------------------------------------------------------
+
+_NON_SKILL_ROUTES = {
+    "packs", "topic", "official", "audits", "docs", "agent", "trending",
+    "hot", "about", "contact", "privacy", "terms", "b", "",
+}
+
+
+def _parse_skills_sh_url(url: str) -> dict:
+    """Parse a skills.sh page URL into its path segments."""
+    if url.startswith("skills.sh/") or url.startswith("www.skills.sh/"):
+        url = "https://" + url
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        raise ValueError("not a skills.sh skill page URL")
+    if parts[0] in _NON_SKILL_ROUTES:
+        raise ValueError(f"{parsed.path!r} is not a skill page on skills.sh")
+    return {"parts": parts, "url": f"{SKILLS_SH}/{ '/'.join(parts) }"}
+
+
+def _scrape_skill_page(info: dict, url: str) -> None:
+    """Fill best-effort description / installs / install command from HTML."""
+    try:
+        html = _client.get(url, follow_redirects=True).text
+    except httpx.HTTPError:
+        return
+    m = re.search(r'userInteractionCount"?\s*[:=]\s*(\d+)', html)
+    if m:
+        info["installs"] = int(m.group(1))
+    m = re.search(r'"description"\s*:\s*"((?:[^"\\]|\\.)*)"', html)
+    if m:
+        info["description"] = m.group(1).replace("\\\"", '"')[:300]
+    m = re.search(r"skills add ([^<\n]+)", html)
+    if m:
+        info["install_cmd"] = "skills add " + m.group(1).strip()
+
+
+def resolve_skills_sh_url(url: str) -> dict:
+    """Resolve a skills.sh skill page into installable metadata.
+
+    GitHub sources get {owner, repo, skill} and can be installed via GitHub
+    raw. Well-known sources (``/site/<domain>/<skill>``) are reported but not
+    installable through this tool.
+    """
+    parsed = _parse_skills_sh_url(url)
+    parts = parsed["parts"]
+    info = {
+        "url": parsed["url"],
+        "source_type": "well-known",
+        "owner": None,
+        "repo": None,
+        "skill": None,
+        "domain": None,
+        "description": "",
+        "installs": None,
+        "install_cmd": "",
+    }
+
+    if parts[0] == "site":
+        # /site/<domain>/<skill>
+        info["domain"] = parts[1]
+        info["skill"] = parts[2] if len(parts) > 2 else None
+        _scrape_skill_page(info, parsed["url"])
+        return info
+
+    # /<owner>/<repo>[/<skill>]
+    info["source_type"] = "github"
+    info["owner"] = parts[0]
+    info["repo"] = parts[1]
+    info["repo_url"] = f"https://github.com/{parts[0]}/{parts[1]}"
+    info["skill"] = parts[2] if len(parts) > 2 else None
+    _scrape_skill_page(info, parsed["url"])
+    return info
+
+
+# ---------------------------------------------------------------------------
 # SkillsMD registry (skills.sh-style install counts / popularity data)
 # ---------------------------------------------------------------------------
 
@@ -208,10 +288,84 @@ def skillsmd_search(q: str, limit: int = 30) -> list[dict]:
     return resp.json().get("results", [])
 
 
+def skillsmd_all_repos(limit: int = 200) -> list[dict]:
+    """Fetch all skills from skills.md and group them by repository.
+
+    Returns a list of repos, each with its list of skills.
+    """
+    resp = _client.get(f"{SKILLSMD_API}/skills", params={"limit": limit, "filter": "all"})
+    resp.raise_for_status()
+    skills = resp.json().get("skills", [])
+
+    repos: dict[str, dict] = {}
+    for s in skills:
+        repo_key = s.get("repo", "")
+        if not repo_key:
+            continue
+        if repo_key not in repos:
+            repos[repo_key] = {
+                "owner": repo_key.split("/")[0] if "/" in repo_key else "",
+                "repo": repo_key.split("/", 1)[1] if "/" in repo_key else repo_key,
+                "name": repo_key,
+                "description": "",
+                "skills": [],
+                "total_installs": 0,
+                "total_stars": 0,
+                "language": s.get("language") or "",
+            }
+        r = repos[repo_key]
+        r["skills"].append({
+            "name": s.get("name", ""),
+            "description": s.get("desc", ""),
+            "installs": s.get("installs", 0),
+            "stars": s.get("stars", 0),
+            "tags": s.get("tags", []),
+        })
+        r["total_installs"] += s.get("installs", 0)
+        r["total_stars"] += s.get("stars", 0)
+        if s.get("desc") and not r["description"]:
+            r["description"] = s["desc"]
+
+    result = sorted(repos.values(), key=lambda r: -r["total_installs"])
+    return result
+
+
 def skillsmd_stats() -> dict:
     resp = _client.get(f"{SKILLSMD_API}/stats")
     resp.raise_for_status()
     return resp.json()
+
+
+def skills_sh_search(q: str, limit: int = 50) -> list[dict]:
+    """Search the full skills.sh catalog (8k+ skills) via its public API.
+
+    skills.sh's own site uses ``/api/search`` client-side, and it works
+    without a Vercel OIDC token. Only the ``/api/v1/`` endpoints are
+    authenticated.
+    """
+    resp = _client.get(f"{SKILLS_SH}/api/search", params={"q": q, "limit": limit})
+    resp.raise_for_status()
+    data = resp.json()
+    out = []
+    for s in data.get("skills", []):
+        src = s.get("source") or ""
+        owner, repo = src.split("/", 1) if "/" in src else (src, "")
+        out.append(
+            {
+                "name": s.get("name") or "",
+                "skill": s.get("skillId") or "",
+                "description": "",
+                "tags": [],
+                "installs": s.get("installs", 0),
+                "stars": None,
+                "repo": src,
+                "owner": owner,
+                "repo_name": repo,
+                "id": s.get("id") or "",
+                "search_type": data.get("searchType") or "",
+            }
+        )
+    return out
 
 
 # Curated catalog of well-known skill repositories (skills.sh leaderboard picks).

@@ -118,22 +118,33 @@ def supports_tools(model: str) -> bool:
     if cached and time.time() - cached[1] < _TOOL_PROBE_TTL:
         return cached[0]
     ok = False
-    try:
-        resp = httpx.post(
-            f"{OLLAMA_URL}/api/chat",
-            json={
-                "model": model,
-                "stream": False,
-                "num_predict": 16,
-                "messages": [{"role": "user", "content": _TOOL_PROBE_MSG}],
-                "tools": _TOOL_PROBE_TOOLS,
-            },
-            timeout=60,
-        )
-        resp.raise_for_status()
-        ok = bool((resp.json().get("message") or {}).get("tool_calls"))
-    except httpx.HTTPError:
-        ok = False
+    # num_predict must be generous: emitting a full tool-call JSON object
+    # can take 40-80+ tokens, so a tight cap (e.g. 16) makes capable models
+    # (lfm2.5, etc.) fail to finish the object and look tool-incapable.
+    for attempt in range(2):
+        try:
+            resp = httpx.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": model,
+                    "stream": False,
+                    "num_predict": 256,
+                    "messages": [{"role": "user", "content": _TOOL_PROBE_MSG}],
+                    "tools": _TOOL_PROBE_TOOLS,
+                },
+                timeout=60,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            msg = body.get("message") or {}
+            ok = bool(msg.get("tool_calls"))
+            if ok:
+                break
+            # Retry once after a small delay: some models race their first
+            # completion; the second attempt is far more reliable.
+            time.sleep(0.75)
+        except httpx.HTTPError:
+            ok = False
     _tool_capability_cache[model] = (ok, time.time())
     return ok
 
@@ -186,6 +197,35 @@ def list_skills() -> list[dict]:
     return skills_mod.load_skills()
 
 
+@app.delete("/api/skills/{name}")
+def delete_skill(name: str) -> dict:
+    """Delete an installed skill (its whole directory under a skill dir)."""
+    skills = skills_mod.load_skills()
+    skill = next((s for s in skills if s["name"] == name), None)
+    if not skill:
+        raise HTTPException(status_code=404, detail=f"Skill '{name}' not found")
+
+    skill_path = Path(skill["path"])
+    skill_dir = skill_path.parent
+
+    # Safety: only allow deleting skills that live under one of the managed
+    # skill directories, never arbitrary paths.
+    roots = [d.resolve() for d in skills_mod.default_skill_dirs()]
+    resolved = skill_dir.resolve()
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refusing to delete '{name}' outside managed skill directories",
+        )
+
+    try:
+        shutil.rmtree(skill_dir)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete skill: {exc}")
+
+    return {"ok": True, "name": name}
+
+
 # --------------------------------------------------------------------------
 # Marketplace (install skills from skills.sh / GitHub)
 # --------------------------------------------------------------------------
@@ -213,6 +253,20 @@ def marketplace_repos() -> list[dict]:
     return repos
 
 
+@app.get("/api/marketplace/all-repos")
+def marketplace_all_repos(limit: int = 200) -> list[dict]:
+    """All repos from skills.md, grouped by repository with their skills."""
+    try:
+        repos = marketplace.skillsmd_all_repos(limit)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"skillsmd error: {exc}")
+    installed = {s["name"] for s in skills_mod.load_skills()}
+    for r in repos:
+        for sk in r.get("skills", []):
+            sk["installed"] = sk["name"] in installed
+    return repos
+
+
 @app.get("/api/marketplace/trending")
 def marketplace_trending(limit: int = 40, filter: str = "all") -> list[dict]:
     try:
@@ -224,13 +278,27 @@ def marketplace_trending(limit: int = 40, filter: str = "all") -> list[dict]:
 
 @app.get("/api/marketplace/search")
 def marketplace_search(q: str, limit: int = 30) -> list[dict]:
+    """Search the FULL skills.sh catalog first; fall back to skillsmd."""
     q = q.strip()
     if not q:
         return []
     try:
-        skills = marketplace.skillsmd_search(q, limit)
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"skillsmd error: {exc}")
+        skills = marketplace.skills_sh_search(q, limit)
+    except httpx.HTTPError:
+        try:
+            skills = marketplace.skillsmd_search(q, limit)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"search error: {exc}")
+        return _mark_installed(skills)
+    try:
+        md = {s.get("name"): s for s in marketplace.skillsmd_search(q, limit)}
+        for s in skills:
+            m = md.get(s["name"])
+            if m:
+                s["description"] = m.get("desc") or m.get("description") or ""
+                s["tags"] = m.get("tags", [])
+    except httpx.HTTPError:
+        pass
     return _mark_installed(skills)
 
 
@@ -278,6 +346,85 @@ def marketplace_install(req: InstallRequest):
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"GitHub error: {exc}")
     return result
+
+
+class InstallByUrlRequest(BaseModel):
+    url: str
+    skill: str | None = None
+
+
+class ResolveUrlRequest(BaseModel):
+    url: str
+
+
+@app.post("/api/marketplace/resolve-url")
+def marketplace_resolve_url(req: ResolveUrlRequest):
+    """Fetch skill details from a skills.sh URL WITHOUT installing."""
+    try:
+        info = marketplace.resolve_skills_sh_url(req.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"skills.sh error: {exc}")
+    installed = {s["name"] for s in skills_mod.load_skills()}
+    info["installed"] = bool(info["skill"]) and info["skill"] in installed
+    info["can_install"] = info["source_type"] == "github"
+    return info
+
+
+@app.post("/api/marketplace/install-by-url")
+def marketplace_install_by_url(req: InstallByUrlRequest):
+    try:
+        info = marketplace.resolve_skills_sh_url(req.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"skills.sh error: {exc}")
+
+    if info["source_type"] != "github":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"This is a well-known source skill (not hosted on GitHub), "
+                f"so it can't be installed here. Use: {info['install_cmd']}"
+            ),
+        )
+
+    owner, repo = info["owner"], info["repo"]
+    slug = req.skill or info["skill"]
+    installed = {s["name"] for s in skills_mod.load_skills()}
+
+    if slug:
+        try:
+            result = marketplace.install_skill(owner, repo, slug)
+        except FileNotFoundError:
+            pass
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"GitHub error: {exc}")
+        else:
+            result["info"] = info
+            result["already_installed"] = slug in installed
+            return result
+
+    # Slug not an exact folder name (or missing) — list the repo so the
+    # user can pick the right skill.
+    try:
+        skills = marketplace.list_repo_skills(owner, repo)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"GitHub error: {exc}")
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    for s in skills:
+        s["installed"] = s["name"] in installed
+    return {
+        "requires_pick": True,
+        "owner": owner,
+        "repo": repo,
+        "info": info,
+        "skills": skills,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -394,6 +541,34 @@ def _build_system_prompt(req: ChatRequest, enabled: list[dict]) -> str:
             "python-docx for docx, openpyxl for xlsx. Never use pptxgenjs or "
             "any other library, and never use that library's API from memory — "
             "copy the exact API style shown in the skill.\n"
+            "\n"
+            "## File generation rules (ALWAYS follow these)\n"
+            "When you produce a file, follow these rules exactly:\n"
+            "- .pptx → python-pptx: `from pptx import Presentation; from pptx.util import Inches, Pt`. "
+            "NEVER pptxgenjs. Every slide must have real content, not placeholders.\n"
+            "- .docx → python-docx: `from docx import Document`. Every paragraph must have text.\n"
+            "- .xlsx → openpyxl: `from openpyxl import Workbook`. Fill every cell with data.\n"
+            "- .pdf → reportlab: `from reportlab.pdfgen import canvas` or platypus.\n"
+            "- HTML/SVG → write COMPLETE self-contained markup with all styles inline.\n"
+            "- CSV → proper CSV with comma delimiters and a header row.\n"
+            "CRITICAL: Write every line of code. Never write comments like "
+            "'# add slides here' or '... implement this'. The script must be "
+            "100% complete and runnable.\n"
+            "CRITICAL: When the user asks you to CREATE or MAKE a file (pptx, docx, xlsx, pdf), "
+            "you MUST write the complete runnable code in a fenced code block. Do NOT just "
+            "describe what you would do. Do NOT echo skill instructions back. Do NOT say "
+            "'I will create...' — actually create it by writing the full script. The user "
+            "expects to see a working file, not a plan.\n"
+            "CRITICAL skill-selection rules for file requests:\n"
+            "- A request for SLIDES / a deck / a PRESENTATION (.pptx) uses ONLY the `pptx` skill.\n"
+            "- A request for a Word document (.docx) uses ONLY the `docx` skill.\n"
+            "- A request for a spreadsheet (.xlsx) uses ONLY the `xlsx` skill.\n"
+            "- A request for a PDF uses ONLY the `pdf` skill.\n"
+            "- For ANY file-creation request, NEVER call `implement`, `code-explainer`, "
+            "`creative-writer`, `algorithmic-art`, `canvas-design`, `theme-factory`, "
+            "`design-system`, `essay-writer`, `research`, `summarizer`, or `teach`. "
+            "These skills produce the WRONG artifact and must never be invoked for a "
+            "document the user wants to download.\n"
             "- Call ONLY the skills that genuinely match the task. Do not call a "
             "skill because a keyword in your instructions resembles the topic.\n"
             "- Stay anchored to the user's request: use the EXACT subject, audience "
@@ -403,7 +578,10 @@ def _build_system_prompt(req: ChatRequest, enabled: list[dict]) -> str:
             "multi-section landing page.\n"
             "- If no skill matches the task, answer directly without calling tools.\n"
             "- Never describe your internal tool usage to the user; just deliver "
-            "the result."
+            "the result.\n"
+            "- NEVER write stubs, placeholders, or TODO comments in code. Every "
+            "function body must be complete. Every slide must have text. Every "
+            "cell must have data. The file must be immediately usable."
         )
     return "\n\n".join(parts)
 
@@ -884,6 +1062,45 @@ def serve_file(token: str, name: str):
     return FileResponse(
         path, filename=safe, media_type="application/octet-stream"
     )
+
+
+# Convert Office files (pptx/docx/xlsx) to PDF for in-browser preview.
+# LibreOffice is used off the request thread; the result is cached next to
+# the original so repeated previews are cheap.
+@app.get("/api/files/{token}/{name}/preview")
+async def preview_file(token: str, name: str):
+    work = _RENDER_DIR / token
+    if not work.exists():
+        raise HTTPException(status_code=404, detail="file expired or not found")
+    safe = Path(name).name
+    path = work / safe
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="not found")
+
+    suffix = path.suffix.lower()
+    if suffix not in (".pptx", ".docx", ".xlsx", ".odp", ".ods", ".odt"):
+        raise HTTPException(status_code=415, detail="no preview available for this type")
+
+    preview = work / f"{path.stem}.preview.pdf"
+    if not preview.is_file():
+        import asyncio
+
+        out_dir = work / "preview-out"
+        out_dir.mkdir(exist_ok=True)
+        cmd = [
+            "libreoffice", "--headless", "--convert-to", "pdf",
+            "--outdir", str(out_dir), str(path),
+        ]
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=120
+        )
+        produced = out_dir / f"{path.stem}.pdf"
+        if proc.returncode != 0 or not produced.is_file():
+            raise HTTPException(status_code=500, detail="conversion failed")
+        preview.write_bytes(produced.read_bytes())
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+    return FileResponse(preview, media_type="application/pdf")
 
 
 def _parse_outline(markdown: str) -> list[dict]:

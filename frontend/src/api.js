@@ -12,9 +12,12 @@ async function j(url, options) {
 export const getModels = () => j(`${BASE}/models`)
 export const getPing = () => j(`${BASE}/ping`)
 export const getSkills = () => j(`${BASE}/skills`)
+export const deleteSkill = (name) =>
+  j(`${BASE}/skills/${encodeURIComponent(name)}`, { method: 'DELETE' })
 export const getModelToolCapability = (model) =>
   j(`${BASE}/model-tool-capability?model=${encodeURIComponent(model)}`)
 export const getMarketplaceRepos = () => j(`${BASE}/marketplace/repos`)
+export const getMarketplaceAllRepos = () => j(`${BASE}/marketplace/all-repos`)
 export const getMarketplaceTrending = (limit = 40, filter = 'all') =>
   j(`${BASE}/marketplace/trending?limit=${limit}&filter=${filter}`)
 export const getMarketplaceSearch = (q, limit = 30) =>
@@ -27,6 +30,18 @@ export const installSkill = (owner, repo, skill) =>
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ owner, repo, skill }),
+  })
+export const installSkillByUrl = (url, skill) =>
+  j(`${BASE}/marketplace/install-by-url`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, skill: skill || undefined }),
+  })
+export const resolveSkillByUrl = (url) =>
+  j(`${BASE}/marketplace/resolve-url`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
   })
 export const getConversations = () => j(`${BASE}/conversations`)
 export const renderFile = (body) =>
@@ -69,6 +84,7 @@ export async function streamChat(
   const reader = resp.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let donePromise = null
 
   while (true) {
     const { done, value } = await reader.read()
@@ -95,8 +111,9 @@ export async function streamChat(
         onSkillUsed(data.name)
       else if (data.type === 'notice' && onNotice) onNotice(data.message)
       else if (data.type === 'done')
-        onDone(data.conversation_id, data.skills || [])
+        donePromise = onDone(data.conversation_id, data.skills || [])
       else if (data.type === 'error') onError(data.error)
     }
   }
+  if (donePromise) await donePromise
 }

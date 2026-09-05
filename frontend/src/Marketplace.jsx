@@ -52,16 +52,19 @@ export default function Marketplace({ onClose, onInstalled, installedSkills = []
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [urlInput, setUrlInput] = useState('')
+  const [urlBusy, setUrlBusy] = useState(false)
+  const [urlInfo, setUrlInfo] = useState(null)
   const searchTimer = useRef(null)
 
   useEffect(() => {
     api
-      .getMarketplaceTrending(40, 'all')
+      .getMarketplaceTrending(200, 'all')
       .then(setTrending)
       .catch((e) => setError(e.message))
     api.getMarketplaceStats().then(setStats).catch(() => {})
     api
-      .getMarketplaceRepos()
+      .getMarketplaceAllRepos()
       .then(setRepos)
       .catch(() => {})
   }, [])
@@ -126,28 +129,101 @@ export default function Marketplace({ onClose, onInstalled, installedSkills = []
 
   const installTrending = async (s) => {
     const [owner, repo] = (s.repo || '').split('/')
-    if (!owner || !repo) return
+    const folder = s.skill || s.name
+    if (!owner || !repo || !folder) return
     setError('')
     setNotice('')
     try {
-      const res = await api.installSkill(owner, repo, s.name)
+      const res = await api.installSkill(owner, repo, folder)
       setNotice(
-        `Installed "${s.name}" → ${res.dest} (${res.files.length} files)`,
+        `Installed "${folder}" → ${res.dest} (${res.files.length} files)`,
       )
       setTrending((prev) =>
         prev.map((x) => (x.name === s.name ? { ...x, installed: true } : x)),
+      )
+      setSearchResults((prev) =>
+        prev
+          ? prev.map((x) =>
+              x.name === s.name ? { ...x, installed: true } : x,
+            )
+          : prev,
       )
       onInstalled()
     } catch (e) {
       // The skill may sit inside a multi-skill repo — open the repo browser.
       setError(
-        `Could not install "${s.name}" directly. Opening the repo so you can pick the exact skill…`,
+        `Could not install "${folder}" directly. Opening the repo so you can pick the exact skill…`,
       )
       browseRepo(owner, repo, s.name)
     }
   }
 
-  const list = searchResults || (searchResults === null ? trending : [])
+  const list = searchResults || (searchResults === null && view !== 'repos' ? trending : [])
+
+  const resolveUrl = async () => {
+    const url = urlInput.trim()
+    if (!url) return
+    setError('')
+    setNotice('')
+    setUrlInfo(null)
+    setUrlBusy(true)
+    try {
+      setUrlInfo(await api.resolveSkillByUrl(url))
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setUrlBusy(false)
+    }
+  }
+
+  const installResolved = async () => {
+    if (!urlInfo) return
+    setError('')
+    setNotice('')
+    setUrlBusy(true)
+    try {
+      const res = await api.installSkillByUrl(
+        urlInfo.url,
+        urlInfo.skill || undefined,
+      )
+      if (res.requires_pick) {
+        setCurrent({
+          owner: res.owner,
+          repo: res.repo,
+          name: `${res.owner}/${res.repo}`,
+        })
+        setRepoSkills(res.skills)
+        setUrlInfo(null)
+        setUrlInput('')
+        setNotice(
+          `"${urlInfo.skill || 'that skill'}" isn't a direct folder in ${res.owner}/${res.repo}. Pick the exact skill below.`,
+        )
+      } else {
+        setNotice(
+          `${res.already_installed ? 'Already installed' : 'Installed'} "${res.name}" from ${res.info.url} → ${res.dest} (${res.files.length} files)`,
+        )
+        setTrending((prev) =>
+          prev.map((s) =>
+            s.name === res.name ? { ...s, installed: true } : s,
+          ),
+        )
+        setSearchResults((prev) =>
+          prev
+            ? prev.map((s) =>
+                s.name === res.name ? { ...s, installed: true } : s,
+              )
+            : prev,
+        )
+        setUrlInfo(null)
+        setUrlInput('')
+        onInstalled()
+      }
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setUrlBusy(false)
+    }
+  }
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -276,18 +352,142 @@ export default function Marketplace({ onClose, onInstalled, installedSkills = []
                 />
               </div>
 
+              <div className="url-tool">
+                <span className="url-tool-label">Found it on skills.sh?</span>
+                <input
+                  className="search-input"
+                  placeholder="Paste a skill link… e.g. www.skills.sh/vercel-labs/skills/find-skills"
+                  value={urlInput}
+                  onChange={(e) => {
+                    setUrlInput(e.target.value)
+                    if (urlInfo) setUrlInfo(null)
+                  }}
+                  onKeyDown={(e) => e.key === 'Enter' && resolveUrl()}
+                />
+                <button
+                  className="btn btn-primary"
+                  disabled={urlBusy || !urlInput.trim()}
+                  onClick={resolveUrl}
+                >
+                  {urlBusy ? 'Looking…' : 'Fetch details'}
+                </button>
+              </div>
+
+              {urlInfo && (
+                <div className="url-preview card">
+                  <div className="card-head">
+                    <b>{urlInfo.skill || urlInfo.domain || 'Skill'}</b>
+                    {urlInfo.installed && (
+                      <span className="installed-tag">installed</span>
+                    )}
+                    {urlInfo.source_type !== 'github' && (
+                      <span className="tag">well-known</span>
+                    )}
+                  </div>
+                  <p className="card-desc">
+                    {urlInfo.description || 'No description available.'}
+                  </p>
+                  <CardMeta
+                    installs={urlInfo.installs}
+                    stars={null}
+                    language={
+                      urlInfo.source_type === 'github'
+                        ? `${urlInfo.owner}/${urlInfo.repo}`
+                        : urlInfo.domain
+                    }
+                  />
+                  <div className="card-foot">
+                    {urlInfo.can_install ? (
+                      <>
+                        <button
+                          className="btn btn-primary"
+                          disabled={urlInfo.installed || urlBusy}
+                          onClick={installResolved}
+                        >
+                          {urlInfo.installed
+                            ? 'Installed'
+                            : urlBusy
+                              ? 'Installing…'
+                              : 'Install this skill'}
+                        </button>
+                        <a
+                          className="btn btn-ghost"
+                          href={`https://github.com/${urlInfo.owner}/${urlInfo.repo}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          GitHub ↗
+                        </a>
+                      </>
+                    ) : (
+                      <span className="muted">
+                        Not installable here. Use:{' '}
+                        <code>{urlInfo.install_cmd || 'npx skills add'}</code>
+                      </span>
+                    )}
+                    <button
+                      className="btn btn-ghost"
+                      onClick={() => setUrlInfo(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="card-list">
-                {list.length === 0 && !loading && (
+                {view === 'repos' ? (
+                  repos.length === 0 && !loading ? (
+                    <p className="muted">Loading repos…</p>
+                  ) : (
+                    repos.map((r) => (
+                      <div key={r.name} className="card">
+                        <div className="card-head">
+                          <b>{r.owner}/{r.repo}</b>
+                          {r.language && <span className="meta-item">{r.language}</span>}
+                        </div>
+                        <p className="card-desc">{r.description || 'No description'}</p>
+                        <div className="card-meta">
+                          <span className="meta-item">
+                            <b>{formatCount(r.total_installs)}</b> installs
+                          </span>
+                          <span className="meta-item">
+                            <b>{formatCount(r.total_stars)}</b> stars
+                          </span>
+                          <span className="meta-item">
+                            <b>{r.skills.length}</b> skill{r.skills.length !== 1 ? 's' : ''}
+                          </span>
+                        </div>
+                        <div className="card-foot">
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => browseRepo(r.owner, r.repo, r.name)}
+                          >
+                            Browse {r.skills.length} skill{r.skills.length !== 1 ? 's' : ''}
+                          </button>
+                          <a
+                            className="btn btn-ghost"
+                            href={`https://github.com/${r.owner}/${r.repo}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            GitHub ↗
+                          </a>
+                        </div>
+                      </div>
+                    ))
+                  )
+                ) : list.length === 0 && !loading ? (
                   <p className="muted">
                     {view === 'search'
                       ? 'No matches. Try another term.'
                       : 'Loading…'}
                   </p>
-                )}
-                {list.map((s) => {
-                  const [owner, repo] = (s.repo || '').split('/')
-                  const isInstalled = s.installed || installedSet.has(s.name)
-                  return (
+                ) : (
+                  list.map((s) => {
+                    const [owner, repo] = (s.repo || '').split('/')
+                    const isInstalled = s.installed || installedSet.has(s.name)
+                    return (
                     <div key={`${s.repo}-${s.name}`} className="card">
                       <div className="card-head">
                         <b>{s.name}</b>
@@ -340,8 +540,9 @@ export default function Marketplace({ onClose, onInstalled, installedSkills = []
                         )}
                       </div>
                     </div>
-                  )
-                })}
+                    )
+                  })
+                )}
               </div>
             </>
           )}
